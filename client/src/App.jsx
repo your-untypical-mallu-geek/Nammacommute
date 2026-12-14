@@ -1,313 +1,162 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 
-const STATIONS = [
-  'Indiranagar',
-  'MG Road',
-  'Majestic',
-  'Jayanagar',
-  'Whitefield (Kadugodi)'
-];
+const STATIONS = ['Whitefield (Kadugodi)', 'Indiranagar', 'MG Road', 'Majestic', 'Jayanagar'];
+
+const load = (k, fallback) => {
+  try { return JSON.parse(localStorage.getItem(k)) ?? fallback; } catch { return fallback; }
+};
+const save = (k, v) => {
+  try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage blocked */ }
+};
 
 export default function App() {
   const [rides, setRides] = useState([]);
   const [feeders, setFeeders] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
-  const [joinNames, setJoinNames] = useState({});
-  const [form, setForm] = useState({
-    metroStation: STATIONS[0],
-    exitGate: 'Gate B',
-    destination: '',
-    totalFare: 60,
-    riderName: ''
-  });
+  const [station, setStation] = useState('ALL');
+  const [query, setQuery] = useState('');
+  const [name, setName] = useState(() => load('nc-name', ''));
+  const [seats, setSeats] = useState(() => load('nc-seats', {}));
+  const [status, setStatus] = useState('loading');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({ metroStation: 'Indiranagar', exitGate: '', destination: '', totalFare: 90, seatsTotal: 3 });
 
-  const loadAll = async () => {
+  const refresh = useCallback(async () => {
     try {
-      setError('');
-      const [ridesRes, feedersRes] = await Promise.all([
-        axios.get('/api/rides'),
-        axios.get('/api/feeders')
-      ]);
-      setRides(Array.isArray(ridesRes.data) ? ridesRes.data : []);
-      setFeeders(Array.isArray(feedersRes.data) ? feedersRes.data : []);
-    } catch (err) {
-      setError(err.response?.data?.error || 'Unable to load live commute data.');
-    } finally {
-      setLoading(false);
+      const [r, f] = await Promise.all([axios.get('/api/rides'), axios.get('/api/feeders')]);
+      setRides(r.data);
+      setFeeders(f.data);
+      setStatus('ready');
+    } catch {
+      setStatus('offline');
     }
-  };
-
-  useEffect(() => {
-    loadAll();
   }, []);
 
-  const handleCreate = async (e) => {
-    e.preventDefault();
-    if (!form.destination.trim() || !form.riderName.trim()) return;
+  useEffect(() => {
+    const first = setTimeout(refresh, 0);
+    const timer = setInterval(refresh, 15000);
+    return () => { clearTimeout(first); clearInterval(timer); };
+  }, [refresh]);
+  useEffect(() => save('nc-name', name), [name]);
+  useEffect(() => save('nc-seats', seats), [seats]);
+
+  const act = async (fn, done) => {
+    setBusy(true);
     try {
-      setSubmitting(true);
-      setError('');
-      await axios.post('/api/rides', {
-        ...form,
-        destination: form.destination.trim(),
-        riderName: form.riderName.trim(),
-        totalFare: Number(form.totalFare)
-      });
-      setForm((prev) => ({ ...prev, destination: '' }));
-      await loadAll();
-    } catch (err) {
-      setError(err.response?.data?.error || 'Could not post auto split.');
-    } finally {
-      setSubmitting(false);
+      await fn();
+      setNote(done);
+    } catch (e) {
+      setNote(e.response?.data?.error || 'Network problem. Try again.');
     }
+    await refresh();
+    setBusy(false);
   };
 
-  const handleJoin = async (id) => {
-    const riderName = (joinNames[id] || '').trim();
-    if (!riderName) {
-      setError('Enter your name on the ride card before joining.');
+  const post = (e) => {
+    e.preventDefault();
+    act(async () => {
+      const { data } = await axios.post('/api/rides', { ...form, riderName: name });
+      setSeats((s) => ({ ...s, [data.ride._id]: data.key }));
+      setForm((f) => ({ ...f, destination: '' }));
+    }, 'Your split is posted.');
+  };
+  const join = (id) => {
+    if (!name.trim()) {
+      setNote('Enter your name first.');
+      document.getElementById('name').focus();
       return;
     }
-    try {
-      setError('');
-      await axios.patch(`/api/rides/${id}/join`, { riderName });
-      setJoinNames((prev) => ({ ...prev, [id]: '' }));
-      await loadAll();
-    } catch (err) {
-      setError(err.response?.data?.error || 'Could not join ride.');
-    }
+    act(async () => {
+      const { data } = await axios.patch(`/api/rides/${id}/join`, { riderName: name });
+      setSeats((s) => ({ ...s, [id]: data.key }));
+    }, 'Seat saved. Meet at the exit gate.');
+  };
+  const leave = (id) => act(async () => {
+    await axios.patch(`/api/rides/${id}/leave`, { key: seats[id] });
+    setSeats((s) => Object.fromEntries(Object.entries(s).filter(([k]) => k !== id)));
+  }, 'You left the ride.');
+  const share = async (r) => {
+    const msg = `Auto split: ${r.metroStation} (${r.exitGate}) to ${r.destination}. Join at ${location.origin}`;
+    if (navigator.share) return navigator.share({ text: msg }).catch(() => {});
+    window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank', 'noopener');
   };
 
+  const pick = (s) => { setStation(s); if (s !== 'ALL') setForm((f) => ({ ...f, metroStation: s })); };
+  const field = (k) => ({ value: form[k], onChange: (e) => setForm({ ...form, [k]: e.target.value }) });
+  const shown = rides.filter((r) =>
+    (station === 'ALL' || r.metroStation === station) && r.destination.toLowerCase().includes(query.toLowerCase()));
+
   return (
-    <div
-      style={{
-        maxWidth: '760px',
-        margin: '0 auto',
-        padding: '24px 16px',
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-        color: '#111827'
-      }}
-    >
-      <header
-        style={{
-          background: 'linear-gradient(135deg, #7c3aed 0%, #ec4899 55%, #f59e0b 100%)',
-          color: '#ffffff',
-          padding: '20px',
-          borderRadius: '14px',
-          marginBottom: '20px'
-        }}
-      >
-        <h1 style={{ margin: 0, fontSize: '1.75rem' }}>NammaCommute Live</h1>
-        <p style={{ margin: '6px 0 0', opacity: 0.95 }}>
-          Bengaluru Metro Feeder Status & Shared Auto Splits
-        </p>
-      </header>
-
-      {error && (
-        <div
-          role="alert"
-          style={{
-            background: '#fee2e2',
-            border: '1px solid #ef4444',
-            color: '#991b1b',
-            padding: '12px 14px',
-            borderRadius: '10px',
-            marginBottom: '16px',
-            fontWeight: 600
-          }}
-        >
-          {error}
+    <>
+      <header>
+        <div className="wrap">
+          <p className="brand">ನಮ್ಮ NammaCommute</p>
+          <h1>Get off the metro. Split the auto.</h1>
+          <nav className="line" aria-label="Filter by station">
+            {['ALL', ...STATIONS].map((s) => (
+              <button key={s} aria-pressed={station === s} onClick={() => pick(s)}>{s === 'ALL' ? 'All stations' : s}</button>
+            ))}
+          </nav>
         </div>
-      )}
-
-      <section
-        style={{
-          background: '#fef08a',
-          border: '2px solid #eab308',
-          borderRadius: '12px',
-          padding: '16px',
-          marginBottom: '20px'
-        }}
-      >
-        <h2 style={{ marginTop: 0, fontSize: '1.15rem' }}>BMTC Metro Feeder Buses</h2>
-        {feeders.map((f) => (
-          <div
-            key={f.route}
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '8px',
-              padding: '8px 0',
-              borderBottom: '1px solid rgba(202, 138, 4, 0.35)'
-            }}
-          >
-            <span>
-              <strong>{f.route}</strong>: {f.from} → {f.to}
-            </span>
-            <span>
-              <strong>{f.etaMins} min</strong> · {f.crowd} crowd
-            </span>
+      </header>
+      <main className="wrap">
+        <section>
+          <div className="bar">
+            <h2>Rides leaving soon</h2>
+            <input type="search" aria-label="Search destination" placeholder="Where to?" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
-        ))}
-      </section>
-
-      <form
-        onSubmit={handleCreate}
-        style={{
-          display: 'grid',
-          gap: '10px',
-          background: '#f3e8ff',
-          border: '2px solid #a855f7',
-          borderRadius: '12px',
-          padding: '16px',
-          marginBottom: '24px'
-        }}
-      >
-        <h2 style={{ margin: 0, fontSize: '1.15rem', color: '#581c87' }}>
-          Start an Auto-Rickshaw Split
-        </h2>
-        <input
-          placeholder="Your name"
-          value={form.riderName}
-          onChange={(e) => setForm({ ...form, riderName: e.target.value })}
-          required
-          style={{ padding: '10px', borderRadius: '8px', border: '1px solid #c084fc' }}
-        />
-        <select
-          value={form.metroStation}
-          onChange={(e) => setForm({ ...form, metroStation: e.target.value })}
-          style={{ padding: '10px', borderRadius: '8px', border: '1px solid #c084fc' }}
-        >
-          {STATIONS.map((st) => (
-            <option key={st} value={st}>
-              {st}
-            </option>
-          ))}
-        </select>
-        <input
-          placeholder="Exit gate (e.g., Gate B)"
-          value={form.exitGate}
-          onChange={(e) => setForm({ ...form, exitGate: e.target.value })}
-          style={{ padding: '10px', borderRadius: '8px', border: '1px solid #c084fc' }}
-        />
-        <input
-          placeholder="Destination (e.g., Domlur Flyover)"
-          value={form.destination}
-          onChange={(e) => setForm({ ...form, destination: e.target.value })}
-          required
-          style={{ padding: '10px', borderRadius: '8px', border: '1px solid #c084fc' }}
-        />
-        <input
-          type="number"
-          min={10}
-          max={5000}
-          value={form.totalFare}
-          onChange={(e) => setForm({ ...form, totalFare: e.target.value })}
-          required
-          style={{ padding: '10px', borderRadius: '8px', border: '1px solid #c084fc' }}
-        />
-        <button
-          type="submit"
-          disabled={submitting}
-          style={{
-            background: '#16a34a',
-            color: '#ffffff',
-            padding: '11px 16px',
-            border: 'none',
-            borderRadius: '8px',
-            fontWeight: 700,
-            cursor: 'pointer'
-          }}
-        >
-          {submitting ? 'Posting...' : 'Post Auto Split'}
-        </button>
-      </form>
-
-      <h2 style={{ fontSize: '1.2rem', marginTop: 0 }}>Open Auto Splits</h2>
-      {loading ? (
-        <p>Loading live rides...</p>
-      ) : rides.length === 0 ? (
-        <p>No active auto splits yet. Post the first one above.</p>
-      ) : (
-        rides.map((r) => {
-          const riderCount = Array.isArray(r.riders) && r.riders.length > 0 ? r.riders.length : 1;
-          const perHead = Math.round(Number(r.totalFare || 0) / riderCount);
-          const isFull = r.status === 'FULL' || riderCount >= (r.seatsTotal || 3);
-
-          return (
-            <div
-              key={r._id}
-              style={{
-                border: '2px solid #06b6d4',
-                background: '#ecfeff',
-                borderRadius: '12px',
-                padding: '16px',
-                marginBottom: '12px'
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
-                <strong>
-                  {r.metroStation} ({r.exitGate}) → {r.destination}
-                </strong>
-                <span
-                  style={{
-                    background: isFull ? '#ef4444' : '#16a34a',
-                    color: '#ffffff',
-                    padding: '2px 10px',
-                    borderRadius: '999px',
-                    fontSize: '0.8rem',
-                    fontWeight: 700
-                  }}
-                >
-                  {isFull ? 'FULL' : 'OPEN'}
-                </span>
-              </div>
-              <p style={{ margin: '8px 0 4px' }}>
-                Split fare: <strong>₹{perHead}/person</strong> (Total: ₹{r.totalFare})
-              </p>
-              <p style={{ margin: '4px 0 10px' }}>
-                Riders ({riderCount}/{r.seatsTotal || 3}): {(r.riders || []).join(', ')}
-              </p>
-              {!isFull && (
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <input
-                    placeholder="Your name to join"
-                    value={joinNames[r._id] || ''}
-                    onChange={(e) =>
-                      setJoinNames((prev) => ({ ...prev, [r._id]: e.target.value }))
-                    }
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: '8px',
-                      border: '1px solid #0891b2',
-                      flex: '1 1 180px'
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleJoin(r._id)}
-                    style={{
-                      background: '#2563eb',
-                      color: '#ffffff',
-                      padding: '8px 14px',
-                      border: 'none',
-                      borderRadius: '8px',
-                      fontWeight: 700,
-                      cursor: 'pointer'
-                    }}
-                  >
-                    Join Split
-                  </button>
+          {status === 'loading' && <p>Loading rides…</p>}
+          {status === 'offline' && <p className="empty">Can’t reach the server. Retrying every 15 seconds.</p>}
+          {status === 'ready' && !shown.length && <p className="empty">No rides here yet. Post one and others can join you.</p>}
+          {shown.map((r) => {
+            const full = r.riders.length >= r.seatsTotal;
+            const mine = seats[r._id];
+            const fare = Math.ceil(r.totalFare / (full || mine ? r.riders.length : r.riders.length + 1));
+            return (
+              <article key={r._id} className={full ? 'ticket full' : 'ticket'}>
+                <div>
+                  <h3>{r.destination}</h3>
+                  <p>{r.metroStation}, {r.exitGate}</p>
+                  <p>{r.riders.join(', ')}</p>
+                  <p className="seats" aria-label={`${r.riders.length} of ${r.seatsTotal} seats taken`}>
+                    {Array.from({ length: r.seatsTotal }, (_, i) => <i key={i} className={i < r.riders.length ? 'on' : ''} />)}
+                  </p>
                 </div>
-              )}
-            </div>
-          );
-        })
-      )}
-    </div>
+                <div className="stub">
+                  <strong>₹{fare}</strong>
+                  <small>{full || mine ? 'per head now' : 'if you join'}</small>
+                  {mine ? <button disabled={busy} onClick={() => leave(r._id)}>Leave</button>
+                    : <button disabled={busy || full} onClick={() => join(r._id)}>{full ? 'Full' : 'Join'}</button>}
+                  <button className="quiet" onClick={() => share(r)}>Share</button>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+        <aside>
+          <form onSubmit={post}>
+            <h2>Start a split</h2>
+            <label>Your name<input id="name" required maxLength={30} value={name} onChange={(e) => setName(e.target.value)} /></label>
+            <label>Station<select {...field('metroStation')}>{STATIONS.map((s) => <option key={s}>{s}</option>)}</select></label>
+            <label>Exit gate<input maxLength={20} placeholder="Gate A" {...field('exitGate')} /></label>
+            <label>Destination<input required maxLength={80} placeholder="Domlur flyover" {...field('destination')} /></label>
+            <label>Total fare (₹)<input type="number" required min={10} max={5000} {...field('totalFare')} /></label>
+            <label>Seats<select {...field('seatsTotal')}><option value={2}>2</option><option value={3}>3</option></select></label>
+            <button disabled={busy}>Post split</button>
+          </form>
+          <div className="buses">
+            <h2>Feeder buses</h2>
+            <p>Sample timings, not live tracking.</p>
+            {feeders.map((f) => (
+              <button key={f.route} onClick={() => pick(f.from)}>
+                <b>{f.route}</b><span>{f.from} to {f.to}<small>{f.crowd} crowd</small></span><b>{f.etaMins} min</b>
+              </button>
+            ))}
+          </div>
+        </aside>
+      </main>
+      {note && <button className="toast" role="status" onClick={() => setNote('')}>{note} ✕</button>}
+    </>
   );
 }
